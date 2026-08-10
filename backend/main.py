@@ -23,6 +23,7 @@ from routers.dashboard import router as dashboard_router
 from routers.crm import router as crm_router
 from routers.email import router as email_router
 from routers.quotation import router as quotation_router
+from routers.invoice import router as invoice_router
 from routers.document import router as document_router
 from routers.task import router as task_router
 
@@ -175,6 +176,7 @@ def create_app() -> FastAPI:
     app.include_router(crm_router)
     app.include_router(email_router)
     app.include_router(quotation_router)
+    app.include_router(invoice_router)
     app.include_router(document_router)
     app.include_router(task_router)
     

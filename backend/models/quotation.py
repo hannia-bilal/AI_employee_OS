@@ -12,6 +12,9 @@ class Quotation(Base):
     id = Column(String(50), primary_key=True, index=True)
     client_name = Column(String(100), nullable=False)
     client_email = Column(String(100), nullable=True)
+    subtotal = Column(Float, default=0.0)
+    discount_percent = Column(Float, default=0.0)
+    tax_percent = Column(Float, default=0.0)
     total_amount = Column(Float, default=0.0)
     status = Column(String(50), default="draft")  # draft, sent, accepted, rejected
     valid_until = Column(DateTime, nullable=True)

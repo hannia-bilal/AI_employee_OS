@@ -1,12 +1,45 @@
-"""
-AI Employee OS - Quotation & Invoice Tool
-Real implementation backed by the database.
-"""
+
+from datetime import datetime, timedelta, timezone
+import os
 import uuid
-from datetime import datetime, timedelta
+
 from tools.base_tool import BaseTool, ToolResult, ToolParameter
 from database import SessionLocal
 from models.quotation import Quotation
+from models.invoice import Invoice
+from services.quotation_calculations import calculate_totals, calculate_line_totals
+from services.quotation_item_parser import parse_items_text, has_missing_prices
+from services.quotation_pdf_service import generate_document_pdf
+
+PDF_OUTPUT_DIR = os.getenv("QUOTATION_PDF_DIR", "generated_pdfs")
+os.makedirs(PDF_OUTPUT_DIR, exist_ok=True)
+
+DEFAULT_TAX_PERCENT = 16.0  # Pakistan GST default, matches the original mock
+
+
+def _resolve_items(items_param) -> tuple[list[dict], bool]:
+    """
+    Accepts `items` either as the free-text string the AI currently sends
+    (e.g. "10 laptops at Rs. 500 each") or, if extraction is ever upgraded to
+    send structured data directly, as a list of dicts. Returns (items, had_missing_price).
+    """
+    if isinstance(items_param, list):
+        items = [{
+            "description": i.get("description", "Item"),
+            "quantity": float(i.get("quantity", 1)),
+            "unit_price": float(i.get("unit_price", 0)),
+        } for i in items_param]
+    else:
+        items = parse_items_text(str(items_param or ""))
+    return items, has_missing_prices(items)
+
+
+def _save_pdf(pdf_bytes: bytes, filename: str) -> str:
+    path = os.path.join(PDF_OUTPUT_DIR, filename)
+    with open(path, "wb") as f:
+        f.write(pdf_bytes)
+    return path
+
 
 class CreateQuotationTool(BaseTool):
     @property
@@ -23,8 +56,9 @@ class CreateQuotationTool(BaseTool):
             ToolParameter("customer_name", "string", "Customer name"),
             ToolParameter("items", "string", "Items description with quantities and prices (e.g., '3 custom web modules at Rs. 45,000 each')"),
             ToolParameter("notes", "string", "Additional notes for the quotation", required=False),
-            ToolParameter("discount_percent", "integer", "Discount percentage", required=False),
-            ToolParameter("valid_days", "integer", "Number of days the quotation is valid", required=False),
+            ToolParameter("discount_percent", "float", "Discount percentage", required=False, default=0),
+            ToolParameter("tax_percent", "float", "Tax percentage (defaults to 16% GST)", required=False, default=DEFAULT_TAX_PERCENT),
+            ToolParameter("valid_days", "integer", "Number of days the quotation is valid", required=False, default=30),
         ]
 
     @property
@@ -35,47 +69,77 @@ class CreateQuotationTool(BaseTool):
         customer = params.get("customer_name")
         if not customer:
             return ToolResult(success=False, message="Customer name is required")
-            
-        items_desc = params.get("items", "")
-        discount = params.get("discount_percent") or 0
-        valid_days = params.get("valid_days") or 30
 
-        # Naive calculation from text description could be complex. Just mocking the math.
-        subtotal = 135000.00
-        tax = subtotal * 0.16
-        discount_amount = subtotal * (int(discount) / 100) if discount else 0
-        total = subtotal + tax - discount_amount
+        items, missing_prices = _resolve_items(params.get("items", ""))
+        if not items:
+            return ToolResult(success=False, message="Could not find any items in the request. Please specify what's being quoted.")
+
+        discount_percent = float(params.get("discount_percent") or 0)
+        tax_percent = float(params.get("tax_percent") if params.get("tax_percent") is not None else DEFAULT_TAX_PERCENT)
+        valid_days = int(params.get("valid_days") or 30)
+
+        totals = calculate_totals(items, discount_percent, tax_percent)
+        line_items = calculate_line_totals(items)
 
         with SessionLocal() as db:
             new_id = f"Q-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
             quotation = Quotation(
                 id=new_id,
                 client_name=customer,
-                total_amount=total,
+                client_email=params.get("customer_email"),
+                subtotal=totals["subtotal"],
+                discount_percent=totals["discount_percent"],
+                tax_percent=totals["tax_percent"],
+                total_amount=totals["total_amount"],
                 status="draft",
-                valid_until=datetime.now() + timedelta(days=int(valid_days)),
-                notes=f"{items_desc}\nDiscount: {discount}%\nNotes: {params.get('notes', '')}"
+                valid_until=datetime.now(timezone.utc) + timedelta(days=valid_days),
+                line_items=line_items,
+                notes=params.get("notes"),
             )
             db.add(quotation)
             db.commit()
             db.refresh(quotation)
 
+            pdf_bytes = generate_document_pdf(
+                doc_type="QUOTATION",
+                doc_number=quotation.id,
+                date_str=quotation.created_at.strftime("%Y-%m-%d"),
+                customer={"name": quotation.client_name, "company": None,
+                          "email": quotation.client_email, "phone": None, "address": None},
+                items=line_items,
+                subtotal=totals["subtotal"], discount_percent=totals["discount_percent"],
+                discount_amount=totals["discount_amount"], tax_percent=totals["tax_percent"],
+                tax_amount=totals["tax_amount"], total=totals["total_amount"],
+                extra_field_label="Valid Until",
+                extra_field_value=quotation.valid_until.strftime("%Y-%m-%d"),
+                status_label=quotation.status.upper(), notes=quotation.notes,
+            )
+            pdf_path = _save_pdf(pdf_bytes, f"{quotation.id}.pdf")
+
+            message = f"📝 Quotation {quotation.id} created for {customer} — Total: Rs. {quotation.total_amount:,.2f}"
+            if missing_prices:
+                message += " ⚠️ Some items had no price specified and were set to Rs. 0 — please confirm before sending."
+
             return ToolResult(
                 success=True,
-                message=f"📝 Quotation {quotation.id} created for {customer} — Total: Rs. {total:,.2f}",
+                message=message,
                 data={
                     "quotation_id": quotation.id,
                     "customer": quotation.client_name,
-                    "items_description": items_desc,
-                    "subtotal": subtotal,
-                    "tax": tax,
-                    "discount": discount_amount,
-                    "total": total,
+                    "items": line_items,
+                    "subtotal": totals["subtotal"],
+                    "discount_percent": totals["discount_percent"],
+                    "tax_percent": totals["tax_percent"],
+                    "total": quotation.total_amount,
                     "currency": "PKR",
+                    "valid_until": quotation.valid_until.strftime("%Y-%m-%d"),
                     "status": quotation.status,
+                    "pdf_path": pdf_path,
+                    "had_missing_prices": missing_prices,
                 },
-                display_type="card",
+                display_type="pdf",
             )
+
 
 class CreateInvoiceTool(BaseTool):
     @property
@@ -90,9 +154,15 @@ class CreateInvoiceTool(BaseTool):
     def parameters(self) -> list[ToolParameter]:
         return [
             ToolParameter("customer_name", "string", "Customer name"),
-            ToolParameter("items", "string", "Items description with quantities and prices"),
-            ToolParameter("due_days", "integer", "Payment due in N days", required=False),
+            ToolParameter("items", "string", "Items description with quantities and prices", required=False),
+            ToolParameter("due_days", "integer", "Payment due in N days", required=False, default=30),
+            ToolParameter("discount_percent", "float", "Discount percentage", required=False, default=0),
+            ToolParameter("tax_percent", "float", "Tax percentage (defaults to 16% GST)", required=False, default=DEFAULT_TAX_PERCENT),
             ToolParameter("quotation_id", "string", "Create invoice from existing quotation ID", required=False),
+            ToolParameter(
+                "payment_status", "string", "Initial payment status",
+                required=False, default="unpaid", enum=["unpaid", "partial", "paid"],
+            ),
         ]
 
     @property
@@ -101,34 +171,86 @@ class CreateInvoiceTool(BaseTool):
 
     async def execute(self, params: dict) -> ToolResult:
         customer = params.get("customer_name")
-        due_days = params.get("due_days") or 30
+        if not customer:
+            return ToolResult(success=False, message="Customer name is required")
 
-        total = 156600.00  # Including GST mock
-        
+        due_days = int(params.get("due_days") or 30)
+        payment_status = params.get("payment_status") or "unpaid"
+
         with SessionLocal() as db:
+            linked_quotation = None
+            if params.get("quotation_id"):
+                linked_quotation = db.query(Quotation).filter(Quotation.id == params["quotation_id"]).first()
+
+            if params.get("items"):
+                items, missing_prices = _resolve_items(params.get("items"))
+                discount_percent = float(params.get("discount_percent") or 0)
+                tax_percent = float(params.get("tax_percent") if params.get("tax_percent") is not None else DEFAULT_TAX_PERCENT)
+            elif linked_quotation:
+                items = linked_quotation.line_items
+                discount_percent = linked_quotation.discount_percent
+                tax_percent = linked_quotation.tax_percent
+                missing_prices = False
+            else:
+                return ToolResult(success=False, message="Please specify items, or a valid quotation_id to convert.")
+
+            if not items:
+                return ToolResult(success=False, message="Could not find any items in the request.")
+
+            totals = calculate_totals(items, discount_percent, tax_percent)
+            line_items = calculate_line_totals(items)
+
             new_id = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
-            quotation = Quotation(
+            invoice = Invoice(
                 id=new_id,
                 client_name=customer,
-                total_amount=total,
-                status="invoiced",
-                valid_until=datetime.now() + timedelta(days=int(due_days)),
-                notes=params.get("items", "")
+                client_email=params.get("customer_email"),
+                quotation_id=linked_quotation.id if linked_quotation else None,
+                subtotal=totals["subtotal"],
+                discount_percent=totals["discount_percent"],
+                tax_percent=totals["tax_percent"],
+                total_amount=totals["total_amount"],
+                payment_status=payment_status,
+                due_date=datetime.now(timezone.utc) + timedelta(days=due_days),
+                line_items=line_items,
+                notes=params.get("notes"),
             )
-            db.add(quotation)
+            db.add(invoice)
             db.commit()
-            db.refresh(quotation)
+            db.refresh(invoice)
+
+            pdf_bytes = generate_document_pdf(
+                doc_type="INVOICE",
+                doc_number=invoice.id,
+                date_str=invoice.created_at.strftime("%Y-%m-%d"),
+                customer={"name": invoice.client_name, "company": None,
+                          "email": invoice.client_email, "phone": None, "address": None},
+                items=line_items,
+                subtotal=totals["subtotal"], discount_percent=totals["discount_percent"],
+                discount_amount=totals["discount_amount"], tax_percent=totals["tax_percent"],
+                tax_amount=totals["tax_amount"], total=totals["total_amount"],
+                extra_field_label="Due Date", extra_field_value=invoice.due_date.strftime("%Y-%m-%d"),
+                status_label=invoice.payment_status.upper(),
+            )
+            pdf_path = _save_pdf(pdf_bytes, f"{invoice.id}.pdf")
+
+            message = f"🧾 Invoice {invoice.id} created for {customer} — Total: Rs. {invoice.total_amount:,.2f} ({invoice.payment_status})"
+            if missing_prices:
+                message += " ⚠️ Some items had no price specified and were set to Rs. 0 — please confirm before sending."
 
             return ToolResult(
                 success=True,
-                message=f"🧾 Invoice {quotation.id} created for {customer} — Total: Rs. {total:,.2f}",
+                message=message,
                 data={
-                    "invoice_id": quotation.id,
-                    "customer": customer,
-                    "items_description": params.get("items", ""),
-                    "total": total,
+                    "invoice_id": invoice.id,
+                    "customer": invoice.client_name,
+                    "items": line_items,
+                    "total": invoice.total_amount,
                     "currency": "PKR",
-                    "status": quotation.status,
+                    "due_date": invoice.due_date.strftime("%Y-%m-%d"),
+                    "status": invoice.payment_status,
+                    "pdf_path": pdf_path,
+                    "had_missing_prices": missing_prices,
                 },
-                display_type="card",
+                display_type="pdf",
             )

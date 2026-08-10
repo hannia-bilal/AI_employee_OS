@@ -47,6 +47,9 @@ class EmailResponse(EmailBase):
 class QuotationBase(BaseModel):
     client_name: str
     client_email: Optional[str] = None
+    subtotal: Optional[float] = 0.0
+    discount_percent: Optional[float] = 0.0
+    tax_percent: Optional[float] = 0.0
     total_amount: Optional[float] = 0.0
     status: Optional[str] = "draft"
     valid_until: Optional[datetime] = None
@@ -57,6 +60,31 @@ class QuotationCreate(QuotationBase):
     id: str
 
 class QuotationResponse(QuotationBase):
+    id: str
+    created_at: datetime
+    updated_at: datetime
+    class Config:
+        from_attributes = True
+
+# Invoice Schemas
+class InvoiceBase(BaseModel):
+    client_name: str
+    client_email: Optional[str] = None
+    quotation_id: Optional[str] = None
+    subtotal: Optional[float] = 0.0
+    discount_percent: Optional[float] = 0.0
+    tax_percent: Optional[float] = 0.0
+    total_amount: Optional[float] = 0.0
+    amount_paid: Optional[float] = 0.0
+    payment_status: Optional[str] = "unpaid"
+    due_date: Optional[datetime] = None
+    line_items: Optional[List[Dict[str, Any]]] = []
+    notes: Optional[str] = None
+
+class InvoiceCreate(InvoiceBase):
+    id: str
+
+class InvoiceResponse(InvoiceBase):
     id: str
     created_at: datetime
     updated_at: datetime

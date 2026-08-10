@@ -6,9 +6,10 @@ from models.ai_employee import AIEmployee
 from models.crm import Customer
 from models.email import EmailMessage
 from models.quotation import Quotation
+from models.invoice import Invoice
 from models.document import Document
 from models.task import TaskItem
 from models.whatsapp import WhatsAppMessage
 from models.report import Report
 
-__all__ = ["Conversation", "Message", "AgentAction", "AIEmployee", "Customer", "EmailMessage", "Quotation", "Document", "TaskItem", "WhatsAppMessage", "Report"]
+__all__ = ["Conversation", "Message", "AgentAction", "AIEmployee", "Customer", "EmailMessage", "Quotation", "Invoice", "Document", "TaskItem", "WhatsAppMessage", "Report"]
