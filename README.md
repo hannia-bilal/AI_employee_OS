@@ -85,3 +85,4 @@ The system is built to be fully functional out-of-the-box using mock integration
 - **Muhammad Awais** - AI Executive Assistant & Module Integration Lead
 - **Faez Ahmed** - CRM Module
 - **Taskeen Mustafa** - Email API Module Integration
+- **Absar Akbar**     - Document and Meeting Intelligence 
